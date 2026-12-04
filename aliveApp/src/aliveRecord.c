@@ -25,6 +25,27 @@
   #include <stdint.h> 
 #endif
 
+#if defined(vxWorks) && defined(_WRS_VXWORKS_MAJOR) && \
+    (_WRS_VXWORKS_MAJOR > 6 || (_WRS_VXWORKS_MAJOR == 6 && _WRS_VXWORKS_MINOR >= 9))
+  #include <sys/ioctl.h>
+  #include <ipnet/ipioctl.h>
+  #include <net/ifaddrs.h>
+  #include <symLib.h>
+  #include <sysSymTbl.h>
+  #define ALIVE_HWINFO 1
+#elif defined(__rtems__) && defined(RTEMS_LIBBSD_STACK)
+  /* Motorola BSPs provide this. Other BSPs can omit the serial number. */
+  extern char BSP_serialNumber[] __attribute__((weak));
+  #include <ifaddrs.h>
+  #define ALIVE_HWINFO 1
+#endif
+
+#ifdef ALIVE_HWINFO
+  #include <sys/socket.h>
+  #include <net/if.h>
+  #include <net/if_dl.h>
+#endif
+
 #include <stddef.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -219,6 +240,120 @@ static char *buffer_adder_8string_nullcheck( char *bptr, char *string)
 }
 
 
+#ifdef ALIVE_HWINFO
+#ifdef vxWorks
+static void hwinfo_vpd_serial(char *out, size_t capacity)
+{
+  char *symbol;
+  SYM_TYPE type;
+  const unsigned char *vpd;
+  size_t offset;
+
+  if (symFindByName(sysSymTbl, "sysVpd", &symbol, &type) != OK || !symbol)
+    return;
+
+  vpd = (const unsigned char *) symbol;
+  if (memcmp(vpd, "MOTOROLA", 8) != 0)
+    return;
+
+  /* Motorola VPD has a 256-byte buffer of type-length-value fields. */
+  for (offset = 8; offset + 2 <= 256 && vpd[offset] != 0xff; )
+    {
+      size_t length = vpd[offset + 1];
+      if (length > 256 - offset - 2)
+        break;
+      if (vpd[offset] == 3 && length > 0)
+        {
+          snprintf(out, capacity, "S/N %.*s", (int) (length < 31 ? length : 31),
+                   (const char *) (vpd + offset + 2));
+          return;
+        }
+      offset += 2 + length;
+    }
+}
+#endif
+
+static size_t hwinfo_build(char *out, size_t capacity)
+{
+  struct ifaddrs *interfaces, *ifa;
+  size_t used;
+#ifdef vxWorks
+  int fd;
+#endif
+
+  out[0] = '\0';
+#ifdef vxWorks
+  hwinfo_vpd_serial(out, capacity);
+#else
+  if (BSP_serialNumber && BSP_serialNumber[0])
+    snprintf(out, capacity, "S/N %.31s", BSP_serialNumber);
+#endif
+  used = strlen(out);
+
+  if (getifaddrs(&interfaces) != 0)
+    return used;
+#ifdef vxWorks
+  fd = socket(AF_INET, SOCK_DGRAM, 0);
+#endif
+  for (ifa = interfaces; ifa; ifa = ifa->ifa_next)
+    {
+      const unsigned char *mac;
+      int length;
+#ifdef vxWorks
+      struct ifreq request;
+      const struct ifaddrs *prior;
+      const unsigned char *address;
+#else
+      const struct sockaddr_dl *sdl;
+#endif
+
+      if (!ifa->ifa_name || (ifa->ifa_flags & IFF_LOOPBACK))
+        continue;
+#ifdef vxWorks
+      if (fd < 0)
+        break;
+      for (prior = interfaces; prior != ifa; prior = prior->ifa_next)
+        if (prior->ifa_name && strcmp(prior->ifa_name, ifa->ifa_name) == 0)
+          break;
+      if (prior != ifa)
+        continue;
+      memset(&request, 0, sizeof(request));
+      snprintf(request.ifr_name, sizeof(request.ifr_name), "%s", ifa->ifa_name);
+      if (ioctl(fd, SIOCGIFLLADDR, (int) &request) != 0)
+        continue;
+      address = (const unsigned char *) &request.ifr_addr;
+      /* IPNET returns sa_len, AF_LINK, then the six MAC octets. */
+      if (address[1] != AF_LINK)
+        continue;
+      mac = address + 2;
+#else
+      if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_LINK)
+        continue;
+      sdl = (const struct sockaddr_dl *) ifa->ifa_addr;
+      if (sdl->sdl_alen != 6)
+        continue;
+      mac = (const unsigned char *) LLADDR(sdl);
+#endif
+      length = snprintf(out + used, capacity - used,
+                        "%s%s %02x:%02x:%02x:%02x:%02x:%02x",
+                        used ? "; " : "", ifa->ifa_name,
+                        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+      if (length < 0 || (size_t) length >= capacity - used)
+        {
+          out[used] = '\0';
+          break;
+        }
+      used += length;
+    }
+#ifdef vxWorks
+  if (fd >= 0)
+    close(fd);
+#endif
+  freeifaddrs(interfaces);
+  return used;
+}
+#endif
+
 static void *ioc_alive_listen(void *data)
 {
   aliveRecord *prec = (aliveRecord *) data;
@@ -249,6 +384,10 @@ static void *ioc_alive_listen(void *data)
   // length of data to send, to allow other end to preallocate memory
   int buffer_length;
   // buffer used for sending message
+#ifdef ALIVE_HWINFO
+  char hwinfo[256];
+  size_t hwinfo_len;
+#endif
   char *send_buffer;
   
 #if defined (vxWorks)
@@ -518,6 +657,15 @@ static void *ioc_alive_listen(void *data)
             }
         }
       
+#ifdef ALIVE_HWINFO
+      hwinfo_len = hwinfo_build(hwinfo, sizeof(hwinfo));
+      if (hwinfo_len > 0)
+        {
+          ev_number++;
+          buffer_length += 1 + 6 + 2 + hwinfo_len;
+        }
+#endif
+
       /* Start send procedure */
       
       if( (send_buffer = malloc(buffer_length * sizeof(char))) == NULL)
@@ -574,6 +722,14 @@ static void *ioc_alive_listen(void *data)
             }
 
         }
+
+#ifdef ALIVE_HWINFO
+      if (hwinfo_len > 0)
+        {
+          sptr = buffer_adder_8string(sptr, "HWINFO", 6);
+          sptr = buffer_adder_16string(sptr, hwinfo, hwinfo_len);
+        }
+#endif
 
 #ifdef vxWorks
       sptr = buffer_adder_8string_autolen( sptr, bootparams.bootDev);
