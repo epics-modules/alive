@@ -25,6 +25,15 @@
   #include <stdint.h> 
 #endif
 
+#if defined(__rtems__) && defined(RTEMS_LIBBSD_STACK)
+  #include <sys/socket.h>
+  #include <net/if.h>
+  #include <net/if_dl.h>
+  #include <ifaddrs.h>
+  /* Motorola BSPs provide this. Other BSPs can omit the serial number. */
+  extern char BSP_serialNumber[] __attribute__((weak));
+#endif
+
 #include <stddef.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -219,6 +228,50 @@ static char *buffer_adder_8string_nullcheck( char *bptr, char *string)
 }
 
 
+#if defined(__rtems__) && defined(RTEMS_LIBBSD_STACK)
+static size_t hwinfo_build(char *out, size_t capacity)
+{
+  struct ifaddrs *interfaces, *ifa;
+  size_t used = 0;
+
+  out[0] = '\0';
+  if (BSP_serialNumber && BSP_serialNumber[0])
+    {
+      snprintf(out, capacity, "S/N %.31s", BSP_serialNumber);
+      used = strlen(out);
+    }
+
+  if (getifaddrs(&interfaces) != 0)
+    return used;
+  for (ifa = interfaces; ifa; ifa = ifa->ifa_next)
+    {
+      const struct sockaddr_dl *sdl;
+      const unsigned char *mac;
+      int length;
+
+      if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_LINK ||
+          !ifa->ifa_name || (ifa->ifa_flags & IFF_LOOPBACK))
+        continue;
+      sdl = (const struct sockaddr_dl *) ifa->ifa_addr;
+      if (sdl->sdl_alen != 6)
+        continue;
+      mac = (const unsigned char *) LLADDR(sdl);
+      length = snprintf(out + used, capacity - used,
+                        "%s%s %02x:%02x:%02x:%02x:%02x:%02x",
+                        used ? "; " : "", ifa->ifa_name,
+                        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+      if (length < 0 || (size_t) length >= capacity - used)
+        {
+          out[used] = '\0';
+          break;
+        }
+      used += length;
+    }
+  freeifaddrs(interfaces);
+  return used;
+}
+#endif
+
 static void *ioc_alive_listen(void *data)
 {
   aliveRecord *prec = (aliveRecord *) data;
@@ -249,6 +302,10 @@ static void *ioc_alive_listen(void *data)
   // length of data to send, to allow other end to preallocate memory
   int buffer_length;
   // buffer used for sending message
+#if defined(__rtems__) && defined(RTEMS_LIBBSD_STACK)
+  char hwinfo[256];
+  size_t hwinfo_len;
+#endif
   char *send_buffer;
   
 #if defined (vxWorks)
@@ -518,6 +575,15 @@ static void *ioc_alive_listen(void *data)
             }
         }
       
+#if defined(__rtems__) && defined(RTEMS_LIBBSD_STACK)
+      hwinfo_len = hwinfo_build(hwinfo, sizeof(hwinfo));
+      if (hwinfo_len > 0)
+        {
+          ev_number++;
+          buffer_length += 1 + 6 + 2 + hwinfo_len;
+        }
+#endif
+
       /* Start send procedure */
       
       if( (send_buffer = malloc(buffer_length * sizeof(char))) == NULL)
@@ -574,6 +640,14 @@ static void *ioc_alive_listen(void *data)
             }
 
         }
+
+#if defined(__rtems__) && defined(RTEMS_LIBBSD_STACK)
+      if (hwinfo_len > 0)
+        {
+          sptr = buffer_adder_8string(sptr, "HWINFO", 6);
+          sptr = buffer_adder_16string(sptr, hwinfo, hwinfo_len);
+        }
+#endif
 
 #ifdef vxWorks
       sptr = buffer_adder_8string_autolen( sptr, bootparams.bootDev);
