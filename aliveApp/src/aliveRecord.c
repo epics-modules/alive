@@ -72,9 +72,9 @@
 /* Create RSET - Record Support Entry Table */
 #define Report NULL
 #define Initialize NULL
-static long init_record();
-static long process();
-static long special();
+static long init_record(struct dbCommon *pcommon, int pass);
+static long process(struct dbCommon *pcommon);
+static long special(struct dbAddr *paddr, int after);
 #define Get_value NULL
 #define Cvt_dbaddr NULL
 #define Get_array_info NULL
@@ -87,8 +87,41 @@ static long special();
 #define Get_graphic_double NULL
 #define Get_control_double NULL
 #define Get_alarm_double NULL
- 
-rset aliveRSET =
+
+#if LT_EPICSBASE(3,16,2,0)
+/* Base < 3.16.2 has no typed_rset, so the "rset" typedef is the legacy
+   untyped struct whose fields use K&R empty parameter lists. Declare a
+   layout-compatible struct with typed function pointers so the RSET
+   initializer below uses real parameter lists (required for strict C,
+   e.g. C23) on all supported Base versions. epicsExportAddress() registers
+   the address, which the record layer casts back to struct rset *; the
+   identical field layout makes this safe. */
+struct aliveRSET_t {
+    long number;
+    long (*report)(void *precord);
+    long (*init)(void);
+    long (*init_record)(struct dbCommon *precord, int pass);
+    long (*process)(struct dbCommon *precord);
+    long (*special)(struct dbAddr *paddr, int after);
+    long (*get_value)(void);
+    long (*cvt_dbaddr)(struct dbAddr *paddr);
+    long (*get_array_info)(struct dbAddr *paddr, long *no_elements, long *offset);
+    long (*put_array_info)(struct dbAddr *paddr, long nNew);
+    long (*get_units)(struct dbAddr *paddr, char *units);
+    long (*get_precision)(const struct dbAddr *paddr, long *precision);
+    long (*get_enum_str)(const struct dbAddr *paddr, char *pbuffer);
+    long (*get_enum_strs)(const struct dbAddr *paddr, struct dbr_enumStrs *p);
+    long (*put_enum_str)(const struct dbAddr *paddr, const char *pbuffer);
+    long (*get_graphic_double)(struct dbAddr *paddr, struct dbr_grDouble *p);
+    long (*get_control_double)(struct dbAddr *paddr, struct dbr_ctrlDouble *p);
+    long (*get_alarm_double)(struct dbAddr *paddr, struct dbr_alDouble *p);
+};
+#define aliveRSET_TYPE struct aliveRSET_t
+#else
+#define aliveRSET_TYPE rset
+#endif
+
+aliveRSET_TYPE aliveRSET =
   {
     RSETNUMBER,
     Report,
@@ -760,9 +793,9 @@ static void *ioc_alive_send(void *data)
   return NULL;
 }
 
-static long init_record(void *precord, int pass)
+static long init_record(struct dbCommon *pcommon, int pass)
 {
-  aliveRecord *prec;
+  aliveRecord *prec = (aliveRecord *) pcommon;
   struct rpvtStruct *prpvt;
 
   epicsTimeStamp start_time;
@@ -770,8 +803,6 @@ static long init_record(void *precord, int pass)
   int i;
   char *p;
   char str[40];
-
-  prec = precord;
 
   if( pass == 0) 
     {
@@ -903,17 +934,19 @@ static long init_record(void *precord, int pass)
   prpvt->listen_thread = 
     epicsThreadCreate("alive_tcp_listen_thread", 51, 
                       epicsThreadGetStackSize(epicsThreadStackMedium),
-                      (EPICSTHREADFUNC) ioc_alive_listen, (void *) precord);
+                      (EPICSTHREADFUNC) ioc_alive_listen, (void *) prec);
   prpvt->send_thread = 
     epicsThreadCreate("alive_udp_send_thread", 50, 
                       epicsThreadGetStackSize(epicsThreadStackMedium),
-                      (EPICSTHREADFUNC) ioc_alive_send, (void *) precord);
+                      (EPICSTHREADFUNC) ioc_alive_send, (void *) prec);
 
   return 0;
 }
 
-static long process(aliveRecord *prec)
+static long process(struct dbCommon *pcommon)
 {
+  aliveRecord *prec = (aliveRecord *) pcommon;
+
   prec->pact = TRUE;
   prec->udf = FALSE;
 

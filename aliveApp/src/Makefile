@@ -9,6 +9,11 @@ include $(TOP)/configure/CONFIG
 
 LIBRARY_IOC += alive
 
+# Use the typed RSET so the record support table compiles under strict C
+# (e.g. C23). A layout-compatible fallback in aliveRecord.c covers Base
+# versions older than 3.16.2 that do not define typed_rset.
+USR_CFLAGS += -DUSE_TYPED_RSET
+
 # aliveRecord.h will be created from aliveRecord.dbd
 DBDINC += aliveRecord
 # Install aliveSupport.dbd into <top>/dbd

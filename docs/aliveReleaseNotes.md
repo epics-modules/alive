@@ -13,6 +13,11 @@ nav_order: 2
 - TOC
 {:toc}
 
+Unreleased
+----------
+
+- **Typed record support table** -- The `alive` record support table now uses the typed RSET (`typed_rset`) when built against EPICS Base 3.16.2 or later, allowing the module to compile under strict C standards such as C23. A layout-compatible fallback keeps the module buildable against Base 3.15.x. The `init_record` and `process` record methods now take a `struct dbCommon *` internally, with no change in behavior.
+
 Release 1-4-2
 -------------
 
